@@ -38,6 +38,9 @@ BROWSER_HEADERS_FILE = os.getenv("BROWSER_HEADERS_FILE")
 
 # Fetching: identify the bot, drop junk pages.
 USER_AGENT = "BoilWaterAdvisoryBot/1.0 (academic research project)"
+# Legacy single-timeout setting. fetch.py uses the per-phase
+# FETCH_*_TIMEOUT values below; this stays only so older code or
+# notes that reference it do not break.
 FETCH_TIMEOUT = 20
 # v4 makes exactly one live attempt per URL, by construction: there
 # is no retry loop in fetch.py and no setting that could restore one.
@@ -97,6 +100,13 @@ DISCOVERY_QUERIES = [
     '"do not drink" water',
 ]
 
-# Dedupe tuning (see dedupe.py).
-DEDUP_CONFIDENCE = 0.6
-DEDUP_DATE_WINDOW_DAYS = 21
+# Dedupe tuning (see dedupe.py). dedupe.py reads these as its
+# defaults; run.py dedupe flags and dedupe.py flags override them.
+DEDUP_MODEL = "gpt-4.1-nano"   # not mini: adjudication is a
+                               # yes/no call, nano is ~4x cheaper
+DEDUP_CONFIDENCE = 0.6         # min LLM confidence to auto-merge
+DEDUP_DATE_WINDOW_DAYS = 21    # max gap between known dates to pair
+DEDUP_MAX_PAIRS = 5000         # default cap on LLM adjudications
+                               # per run (0 on the CLI = no cap);
+                               # pairs past the cap go to the review
+                               # CSV, never silently dropped

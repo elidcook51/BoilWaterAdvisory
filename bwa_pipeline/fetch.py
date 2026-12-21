@@ -1,4 +1,4 @@
-"""Download article text for candidate URLs (v4: live-only).
+"""Download article text for candidate URLs (v5: live-only).
 
 Reads links.csv, fetches each URL with an identified user-agent, checks
 robots.txt first, and extracts the article text with trafilatura
@@ -49,6 +49,7 @@ import json
 import os
 import random
 import re
+import signal
 import sys
 import threading
 import time
@@ -71,10 +72,10 @@ except ImportError:
     import config
 
 try:
-    from state import RunState
+    from state import OutputLock, RunState, unique_tmp_path
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from state import RunState
+    from state import OutputLock, RunState, unique_tmp_path
 
 TEXT_COLUMNS = ["Link", "Loaded", "Text", "publish_date", "source"]
 
@@ -92,6 +93,7 @@ _LIVE_TIMEOUT = httpx.Timeout(
 
 _robots_cache = {}
 _robots_lock = threading.Lock()
+_robots_domain_locks = {}
 
 # Browsers send a full header set with every navigation; a bare
 # User-Agent alone is what bot filters key on (one site 429'd the bot
@@ -112,8 +114,12 @@ DEFAULT_HEADERS = {
 _headers_cache = None
 
 # Markers of a bot-challenge / interstitial page served with HTTP 200
-# (Cloudflare and friends). A 200 carrying one of these is a blocked
-# outcome, not a loaded article -- it must never reach texts.csv.
+# (Cloudflare and friends). A 200 carrying one is a blocked outcome,
+# not a loaded article -- it must never reach texts.csv. Strong
+# markers are challenge machinery and count anywhere. Weak markers
+# are ordinary English ("just a moment", "ray id" in a footer) and
+# only count on a short page with the marker up front, so a long
+# legitimate article mentioning one does not park its host.
 CHALLENGE_MARKERS = (
     "just a moment",
     "checking your browser",
@@ -124,6 +130,14 @@ CHALLENGE_MARKERS = (
     "verify you are human",
     "please verify you are",
 )
+_STRONG_CHALLENGE_MARKERS = (
+    "checking your browser",
+    "cf-chl-",
+    "cf-turnstile",
+    "verify you are human",
+)
+_WEAK_CHALLENGE_MARKERS = tuple(
+    m for m in CHALLENGE_MARKERS if m not in _STRONG_CHALLENGE_MARKERS)
 
 
 def _is_challenge(html):
@@ -131,7 +145,12 @@ def _is_challenge(html):
     if not html:
         return False
     lowered = html.lower()
-    return any(marker in lowered for marker in CHALLENGE_MARKERS)
+    if any(marker in lowered for marker in _STRONG_CHALLENGE_MARKERS):
+        return True
+    if len(html) > 25000:
+        return False
+    head = lowered[:6000]
+    return any(marker in head for marker in _WEAK_CHALLENGE_MARKERS)
 
 
 def _jitter_up(seconds):
@@ -229,7 +248,11 @@ class _RunContext:
                              # where there is no DB to persist to
         self.robots_cache_path = None
         self.parked = {}       # host -> reason
+        self.parked_at = {}    # host -> park time (''/absent = legacy)
         self.host_stats = {}   # host -> outcome counters + latencies
+        self.persisted_stats = {}  # host_stats as last written to the DB
+        self.robots_entries = None  # disk cache, loaded once per run
+        self.robots_dirty = 0
         self.counters = {"curl_cffi_ok": 0}
 
 
@@ -248,15 +271,25 @@ def _host_stat(host):
 
 
 def _record_outcome(host, outcome, latency=None, limiter=None,
-                    retry_after=None):
+                    retry_after=None, provisional=False):
     """Record one classified outcome for a host, in _CTX and the limiter.
 
     outcome is one of ok / rate-limited / blocked / terminal /
     challenge / timeout. Parking is decided here, from the host's own
     history: a challenge page always parks, a 403 parks when the host
     has succeeded before (or 403s three times running with no success).
+
+    provisional=True is for the httpx attempt when a curl_cffi second
+    attempt is about to run: it only arms the host-wide Retry-After
+    pause (so the curl attempt waits its turn), without counting the
+    request, doubling the delay, or parking -- the curl outcome is
+    the one recorded outcome for the URL.
     """
     if not host:
+        return
+    if provisional:
+        if limiter is not None and outcome == "rate-limited":
+            limiter.pause_host(host, retry_after)
         return
     with _CTX.lock:
         stat = _host_stat(host)
@@ -283,7 +316,10 @@ def _record_outcome(host, outcome, latency=None, limiter=None,
             reason = "persistent 403"
         if reason and host not in _CTX.parked:
             _CTX.parked[host] = reason
-            print(f"  parking host {host} ({reason}); Wayback-only from now on")
+            _CTX.parked_at[host] = time.strftime(
+                "%Y-%m-%dT%H:%M:%S", time.localtime())
+            print(f"  parking host {host} ({reason}); Wayback-only "
+                  f"until the park expires")
             # Persist the parking immediately, not only at end-of-run:
             # a SIGKILL mid-run used to lose newly parked hosts.
             if _CTX.state is not None:
@@ -359,6 +395,47 @@ def _parse_crawl_delay(text, ua):
     return best
 
 
+def _robots_entries():
+    """The disk robots cache, loaded once per run ({} when unset)."""
+    if _CTX.robots_entries is None:
+        entries = {}
+        if _CTX.robots_cache_path:
+            try:
+                with open(_CTX.robots_cache_path, encoding="utf-8") as f:
+                    entries = json.load(f)
+                if not isinstance(entries, dict):
+                    entries = {}
+            except (OSError, ValueError):
+                entries = {}
+        _CTX.robots_entries = entries
+    return _CTX.robots_entries
+
+
+def _flush_robots_cache(force=False):
+    """Write the disk robots cache if enough domains changed.
+
+    The v4 code rewrote the whole file on every new domain (O(hosts^2)
+    over a run, with read-modify-write races between workers). Now
+    entries live in memory under a lock and flush in batches, to a
+    unique temp file replaced atomically. Format is unchanged.
+    """
+    with _robots_lock:
+        if not _CTX.robots_cache_path or not _CTX.robots_dirty:
+            return
+        if not force and _CTX.robots_dirty < 100:
+            return
+        entries = dict(_robots_entries())
+        _CTX.robots_dirty = 0
+    try:
+        tmp = unique_tmp_path(_CTX.robots_cache_path)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(entries, f, indent=2, sort_keys=True)
+        os.replace(tmp, _CTX.robots_cache_path)
+    except OSError:
+        with _robots_lock:
+            _CTX.robots_dirty += 1
+
+
 def _robots_fetch(url):
     """Fetch one robots.txt body, using the 24h disk cache when set.
 
@@ -369,16 +446,8 @@ def _robots_fetch(url):
     robots_url = urljoin(url, "/robots.txt")
     ttl = getattr(config, "ROBOTS_CACHE_TTL_HOURS", 24) * 3600
     now = time.time()
-    entries = {}
-    if _CTX.robots_cache_path:
-        try:
-            with open(_CTX.robots_cache_path, encoding="utf-8") as f:
-                entries = json.load(f)
-            if not isinstance(entries, dict):
-                entries = {}
-        except (OSError, ValueError):
-            entries = {}
-    entry = entries.get(domain)
+    with _robots_lock:
+        entry = _robots_entries().get(domain)
     if entry and now - entry.get("fetched_at", 0) < ttl:
         return entry.get("body"), entry.get("status")
     body, status = None, None
@@ -389,15 +458,11 @@ def _robots_fetch(url):
         body = resp.text if status == 200 else None
     except Exception:
         body, status = None, None
-    if _CTX.robots_cache_path:
-        entries[domain] = {"fetched_at": now, "status": status, "body": body}
-        try:
-            tmp = str(_CTX.robots_cache_path) + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(entries, f, indent=2, sort_keys=True)
-            os.replace(tmp, _CTX.robots_cache_path)
-        except OSError:
-            pass
+    with _robots_lock:
+        _robots_entries()[domain] = {"fetched_at": now, "status": status,
+                                     "body": body}
+        _CTX.robots_dirty += 1
+    _flush_robots_cache()
     return body, status
 
 
@@ -411,28 +476,48 @@ def _allowed(url, limiter=None):
     domain = urlparse(url).netloc
     with _robots_lock:
         parser = _robots_cache.get(domain, False)
+        domain_lock = _robots_domain_locks.setdefault(
+            domain, threading.Lock())
     if parser is False:
-        body, status = _robots_fetch(url)
-        if status is not None and 500 <= status < 600:
-            parser = RobotFileParser()
-            parser.parse(["User-agent: *", "Disallow: /"])
-        elif body is None:
-            # No robots.txt (or unreachable): fail open.
-            parser = None
-        else:
-            parser = RobotFileParser()
-            parser.parse(body.splitlines())
-            delay = _parse_crawl_delay(body, config.USER_AGENT)
-            if delay is not None and limiter is not None:
-                limiter.set_crawl_delay(domain, delay)
-        with _robots_lock:
-            _robots_cache.setdefault(domain, parser)
+        # One robots fetch per domain, however many workers arrive
+        # together; the rest wait and then read the cached parser, so
+        # a 5xx-vs-timeout race cannot pick the domain's behaviour.
+        with domain_lock:
+            with _robots_lock:
+                parser = _robots_cache.get(domain, False)
+            if parser is not False:
+                return _robots_allows(parser, url)
+            body, status = _robots_fetch(url)
+            return _robots_store(domain, url, body, status, limiter)
+    return _robots_allows(parser, url)
+
+
+def _robots_allows(parser, url):
     if parser is None:
         return True
     try:
         return parser.can_fetch(config.USER_AGENT, url)
     except Exception:
         return True
+
+
+def _robots_store(domain, url, body, status, limiter):
+    """Build, cache, and apply one domain's robots parser."""
+    if status is not None and 500 <= status < 600:
+        parser = RobotFileParser()
+        parser.parse(["User-agent: *", "Disallow: /"])
+    elif body is None:
+        # No robots.txt (or unreachable): fail open.
+        parser = None
+    else:
+        parser = RobotFileParser()
+        parser.parse(body.splitlines())
+        delay = _parse_crawl_delay(body, config.USER_AGENT)
+        if delay is not None and limiter is not None:
+            limiter.set_crawl_delay(domain, delay)
+    with _robots_lock:
+        parser = _robots_cache.setdefault(domain, parser)
+    return _robots_allows(parser, url)
 
 
 def _extract_text(html, url):
@@ -576,23 +661,34 @@ def _fetch_live(url, client=None, limiter=None, host=None):
             outcome = ("blocked" if resp.status_code == 403
                        else "rate-limited" if resp.status_code == 429
                        else "terminal")
-            _record_outcome(
-                host, outcome, latency, limiter,
-                retry_after=_parse_retry_after(
-                    resp.headers.get("retry-after"))
+            retry_after = (_parse_retry_after(
+                resp.headers.get("retry-after"))
                 if resp.status_code == 429 else None)
             if (resp.status_code in (403, 429)
                     and _curl_may_try(client)
                     and _curl_client() is not None):
+                # Provisional: arm the Retry-After pause, then wait
+                # for a fresh host/global turn before the curl attempt.
+                # Only the curl outcome is recorded for this URL.
+                _record_outcome(host, outcome, latency, limiter,
+                                retry_after=retry_after, provisional=True)
+                if limiter is not None:
+                    limiter.wait_turn(host)
                 return _fetch_live_curl(url, limiter=limiter, host=host)
+            _record_outcome(host, outcome, latency, limiter,
+                            retry_after=retry_after)
             return None, f"HTTP {resp.status_code}"
         content_type = resp.headers.get("content-type", "")
         if "html" not in content_type and content_type:
             return None, f"not HTML ({content_type})"
         if _is_challenge(resp.text):
-            _record_outcome(host, "challenge", latency, limiter)
             if _curl_may_try(client) and _curl_client() is not None:
+                _record_outcome(host, "challenge", latency, limiter,
+                                provisional=True)
+                if limiter is not None:
+                    limiter.wait_turn(host)
                 return _fetch_live_curl(url, limiter=limiter, host=host)
+            _record_outcome(host, "challenge", latency, limiter)
             return None, "challenge page (blocked)"
         _record_outcome(host, "ok", latency, limiter)
         return resp.text, "live"
@@ -709,6 +805,10 @@ class _HostLimiter:
             raise ValueError("per_host must be >= 1")
         if wayback < 1:
             raise ValueError("wayback must be >= 1")
+        if host_delay < 0:
+            raise ValueError("host_delay must be >= 0")
+        if max_rate < 0:
+            raise ValueError("max_rate must be >= 0")
         # wayback is accepted for call compatibility with v3 and
         # validated, but ignored: v4 has no Wayback slot in the live
         # limiter (see the class docstring).
@@ -811,6 +911,21 @@ class _HostLimiter:
                 state["consec_ok"] = 0
             # terminal: no change -- the host answered, just finally.
 
+    def pause_host(self, host, retry_after=None):
+        """Pause one host until its Retry-After passes (no adaptation).
+
+        Used before a curl_cffi second attempt: the pause is armed
+        without counting the httpx outcome or doubling the delay, so
+        one URL still records exactly one outcome.
+        """
+        with self._lock:
+            state = self._host_state(host)
+            pause = (retry_after if retry_after is not None
+                     else state["delay"])
+            state["not_before"] = max(
+                state["not_before"],
+                time.monotonic() + min(pause, 60.0))
+
     def note_rate_limited(self, host, retry_after=None):
         """A 429/5xx for a host (e.g. a CDX lookup): cool it down."""
         self.record_outcome(host, "rate-limited", None, retry_after)
@@ -898,6 +1013,8 @@ def _fetch_one(args):
     url, client, limiter = args
     try:
         loaded, text, note = fetch_text(url, client=client, limiter=limiter)
+    except _StopRequested:
+        return url, False, "", "interrupted"
     except Exception as e:
         return url, False, "", f"worker failed: {e}"
     return url, loaded, text if loaded else "", note
@@ -930,74 +1047,119 @@ def _interleave(rows):
     return out
 
 
-def _load_parked(parked_path, state):
-    """Parked hosts from the state DB and parked_hosts.json, into _CTX."""
-    merged = dict(state.parked_hosts())
+def _load_parked(parked_path, state, clear_parked=False):
+    """Parked hosts from the state DB and parked_hosts.json, into _CTX.
+
+    Parks recorded by v5 carry a park time and expire after
+    PARK_EXPIRY_DAYS (default 30). Legacy parks (no park time in the
+    DB, or only present in the old parked_hosts.json) never expire on
+    their own -- the existing thousands stay parked until Eli clears
+    them with --clear-parked.
+    """
+    if clear_parked:
+        cleared = state.clear_parked()
+        try:
+            os.unlink(parked_path)
+        except OSError:
+            pass
+        print(f"  cleared {cleared} parked host(s) (--clear-parked)")
+        return
+    expiry_days = getattr(config, "PARK_EXPIRY_DAYS", 30)
+    cutoff = ""
+    if expiry_days:
+        cutoff = (datetime.datetime.now()
+                  - datetime.timedelta(days=expiry_days)
+                  ).strftime("%Y-%m-%dT%H:%M:%S")
+    db_hosts = set()
+    expired = []
+    for record in state.parked_records():
+        host = record["host"]
+        db_hosts.add(host)
+        parked_at = record["parked_at"]
+        if cutoff and parked_at and parked_at < cutoff:
+            expired.append(host)
+            continue
+        _CTX.parked[host] = record["park_reason"]
+        if parked_at:
+            _CTX.parked_at[host] = parked_at
+    if expired:
+        state.clear_parked(expired)
+        print(f"  {len(expired)} parked host(s) expired "
+              f"(parked over {expiry_days} days ago); live again")
     try:
         with open(parked_path, encoding="utf-8") as f:
             saved = json.load(f)
         hosts = saved.get("hosts", {}) if isinstance(saved, dict) else {}
         for host, info in hosts.items():
+            if host in db_hosts:
+                continue  # the DB record (or its expiry) wins
             reason = (info.get("reason", "") if isinstance(info, dict)
                       else str(info))
-            merged.setdefault(host, reason)
+            _CTX.parked.setdefault(host, reason)
     except (OSError, ValueError):
         pass
-    for host, reason in merged.items():
-        _CTX.parked[host] = reason
-    if merged:
-        shown = ", ".join(sorted(merged)[:5])
-        extra = "..." if len(merged) > 5 else ""
-        print(f"  {len(merged)} parked host(s) from earlier runs "
+    if _CTX.parked:
+        shown = ", ".join(sorted(_CTX.parked)[:5])
+        extra = "..." if len(_CTX.parked) > 5 else ""
+        print(f"  {len(_CTX.parked)} parked host(s) from earlier runs "
               f"(Wayback-only): {shown}{extra}")
 
 
 def _save_parked(parked_path):
-    """Write the run's parked hosts (parked_hosts.json, beside the out file)."""
+    """Write the run's parked hosts (parked_hosts.json, beside the out
+    file). Always written, even when empty, so a cleared/expired park
+    cannot resurrect from a stale file on the next run."""
     with _CTX.lock:
         parked = dict(_CTX.parked)
-    if not parked:
-        return
+        parked_at = dict(_CTX.parked_at)
     payload = {"hosts": {host: {"reason": reason,
-                                "parked_at": time.strftime(
-                                    "%Y-%m-%dT%H:%M:%S", time.localtime())}
+                                "parked_at": parked_at.get(host, "")}
                          for host, reason in sorted(parked.items())}}
-    tmp = str(parked_path) + ".tmp"
+    tmp = unique_tmp_path(parked_path)
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2, sort_keys=True)
     os.replace(tmp, parked_path)
 
 
 def _persist_hosts(state, limiter):
-    """Write the run's per-host stats and learned delays to the state DB.
+    """Write per-host stats and learned delays to the state DB.
 
-    Counters accumulate across runs: the DB holds each host's totals,
-    not just the latest run's -- this run's counters are added to the
-    stored ones, and latencies keep the most recent 500 samples.
+    Safe to call repeatedly during a run (and at the end): only the
+    counter/latency delta since the last persist is added to the DB
+    totals, so incremental persists never double-count.
     """
     delays = limiter.host_delay_state() if limiter else {}
     with _CTX.lock:
         stats = {h: dict(v) for h, v in _CTX.host_stats.items()}
         parked = dict(_CTX.parked)
+        parked_at = dict(_CTX.parked_at)
+        persisted = {h: dict(v) for h, v in _CTX.persisted_stats.items()}
+    counter_keys = ("requests", "ok", "rate_limited", "blocked",
+                    "terminal", "timeout", "challenge", "cdx_errors")
     for host, stat in stats.items():
         delay = delays.get(host, {})
         existing = state.get_host(host) or {}
-        latencies = (list(existing.get("latencies") or [])
-                     + list(stat["latencies"]))
+        before = persisted.get(host, {})
+        latencies = list(stat["latencies"])
+        old_latencies = list(before.get("latencies") or [])
+        if latencies[:len(old_latencies)] == old_latencies:
+            new_latencies = latencies[len(old_latencies):]
+        else:
+            new_latencies = latencies
+        merged_latencies = (list(existing.get("latencies") or [])
+                            + new_latencies)
+        fields = {key: existing.get(key, 0)
+                  + stat[key] - before.get(key, 0)
+                  for key in counter_keys}
         state.update_host(
             host, parked=host in parked, park_reason=parked.get(host, ""),
-            delay=delay.get("delay", 1.0),
-            concurrency=delay.get("concurrency", 1),
-            requests=existing.get("requests", 0) + stat["requests"],
-            ok=existing.get("ok", 0) + stat["ok"],
-            rate_limited=existing.get("rate_limited", 0)
-            + stat["rate_limited"],
-            blocked=existing.get("blocked", 0) + stat["blocked"],
-            terminal=existing.get("terminal", 0) + stat["terminal"],
-            timeout=existing.get("timeout", 0) + stat["timeout"],
-            challenge=existing.get("challenge", 0) + stat["challenge"],
-            cdx_errors=existing.get("cdx_errors", 0) + stat["cdx_errors"],
-            latencies=latencies[-500:])
+            parked_at=parked_at.get(host, "") if host in parked else "",
+            delay=delay.get("delay", existing.get("delay", 1.0)),
+            concurrency=delay.get("concurrency",
+                                  existing.get("concurrency", 1)),
+            latencies=merged_latencies[-500:], **fields)
+        with _CTX.lock:
+            _CTX.persisted_stats[host] = dict(stat)
     for host, delay in delays.items():
         if host not in stats:
             state.update_host(host, delay=delay["delay"],
@@ -1050,7 +1212,12 @@ def _write_manifest(manifest_path, params, count, ok, taxonomy, started,
                    "elapsed_secs": round(elapsed, 1),
                    "host_requests": total_requests,
                    "effective_req_per_sec":
-                       round(total_requests / elapsed, 2) if elapsed else None},
+                       round(total_requests / elapsed, 2) if elapsed else None,
+                   # Whole-DB outcome buckets, so terminal drops are
+                   # visible instead of silent.
+                   "db_status_counts": (_CTX.state.outcome_counts()
+                                        if _CTX.state is not None
+                                        else {})},
         "taxonomy": dict(sorted(taxonomy.items())),
         # The live pass makes no CDX calls, so this is always 0; the
         # archive command reports its own CDX errors in its manifest.
@@ -1060,7 +1227,7 @@ def _write_manifest(manifest_path, params, count, ok, taxonomy, started,
         "wayback_only_hosts": sorted(parked),
         "hosts": hosts,
     }
-    tmp = str(manifest_path) + ".tmp"
+    tmp = unique_tmp_path(manifest_path)
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2, sort_keys=True)
     os.replace(tmp, manifest_path)
@@ -1079,7 +1246,7 @@ def export_texts_csv(state, link_rows, out_csv):
     """
     out = Path(out_csv)
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out.with_name(out.stem + "_export.tmp")
+    tmp_path = Path(unique_tmp_path(out))
     with open(tmp_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=TEXT_COLUMNS)
         writer.writeheader()
@@ -1097,45 +1264,77 @@ def export_texts_csv(state, link_rows, out_csv):
     os.replace(tmp_path, out)
 
 
-def fetch_all(links_csv, out_csv, limit=None, workers=None, per_host=2,
-              wayback_max=3, host_delay=1.0, max_rate=20,
-              heartbeat_secs=30, curl_cffi=True, chunk_size=2000,
-              retry_failed=False, read_timeout=None):
+def fetch_all(*args, **kwargs):
     """Fetch every URL in links.csv, live only, resuming by URL key.
+
+    One run per --out file: a second fetch/archive run on the same
+    out file fails fast on the output lock instead of interleaving
+    exports and downgrading rows in the shared state DB.
+    """
+    out_csv = kwargs.get("out_csv")
+    if out_csv is None and len(args) > 1:
+        out_csv = args[1]
+    if out_csv is None:
+        return _fetch_all_locked(*args, **kwargs)  # raises TypeError
+    lock = OutputLock(out_csv).acquire()
+    try:
+        return _fetch_all_locked(*args, **kwargs)
+    finally:
+        lock.release()
+
+
+def _fetch_all_locked(links_csv, out_csv, limit=None, workers=None,
+                      per_host=2, wayback_max=3, host_delay=1.0,
+                      max_rate=20, heartbeat_secs=30, curl_cffi=True,
+                      chunk_size=2000, retry_failed=False,
+                      read_timeout=None, clear_parked=False,
+                      allow_subset_links=False):
+    """The fetch run itself; fetch_all holds the output lock.
 
     workers defaults to config.DEFAULT_WORKERS (20, the measured knee);
     per_host caps concurrent requests to any one website (default 2);
     host_delay is the minimum gap in seconds between two requests to
     the same website (default 1.0); max_rate caps total requests per
-    second across all websites (default 20, 0 for no cap). The rate
-    floors only matter with workers > 1. heartbeat_secs prints a
-    progress line every N seconds while fetching (default 30, 0 for
-    none), so a long run on slow sites shows it is still working
-    instead of looking stuck. read_timeout overrides the live read
-    timeout in seconds (default 8).
+    second across all websites (default 20, 0 for no cap). The limiter
+    applies at workers=1 too: sequential is not a politeness bypass.
+    heartbeat_secs prints a progress line every N seconds while
+    fetching (default 30, 0 for none). read_timeout overrides the live
+    read timeout in seconds (default 8).
 
     Each completed URL is recorded in the SQLite state DB next to the
     out file (<stem>_state.db) the moment it resolves -- loaded, or
     deferred to the archive queue as wayback-retry -- and texts.csv is
     rendered from the DB in input order when the run ends (or is
-    interrupted). There is no chunked in-order write: one slow URL
-    cannot stall any other row's recording. A re-run skips every URL
-    already in the DB; with --retry-failed, only rows recorded FAILED
-    (or wayback-retry / archive-deferred) are re-attempted, and rows
-    for URLs no longer in links.csv are dropped by the export.
+    interrupted). A re-run skips URLs already resolved; loaded-but-
+    empty legacy rows and worker-exception failures route back in.
+    With --retry-failed, only retryable rows are re-attempted.
 
     wayback_max and chunk_size are accepted for call compatibility
-    with v3 and ignored: v4 has no Wayback traffic in the live pass
+    with v3 and ignored: v4+ has no Wayback traffic in the live pass
     and no chunked writes.
     """
     global _CTX, _LIVE_TIMEOUT
     _CTX = _RunContext()
     _STOP.clear()
+    _robots_cache.clear()
+    _robots_domain_locks.clear()
     _CTX.curl_cffi = bool(curl_cffi)
     if workers is None:
         workers = getattr(config, "DEFAULT_WORKERS", 20)
     if workers < 1:
         raise ValueError("workers must be >= 1")
+    if per_host < 1:
+        raise ValueError("per_host must be >= 1")
+    if host_delay < 0:
+        raise ValueError("host_delay must be >= 0")
+    if max_rate < 0:
+        raise ValueError("max_rate must be >= 0")
+    if limit is not None and limit < 0:
+        raise ValueError("limit must be >= 0")
+    if heartbeat_secs is not None and heartbeat_secs < 0:
+        raise ValueError("heartbeat_secs must be >= 0")
+    if read_timeout is not None and read_timeout <= 0:
+        raise ValueError("read_timeout must be > 0")
     if read_timeout is not None:
         _LIVE_TIMEOUT = httpx.Timeout(
             connect=getattr(config, "FETCH_CONNECT_TIMEOUT", 5),
@@ -1152,53 +1351,31 @@ def fetch_all(links_csv, out_csv, limit=None, workers=None, per_host=2,
 
     state = RunState(state_path)
     _CTX.state = state
-    _load_parked(parked_path, state)
-
-    links = pd.read_csv(links_csv, dtype=str).fillna("")
-    link_rows = []
-    for _, link_row in links.iterrows():
-        url = (link_row.get("url") or "").strip()
-        if url:
-            link_rows.append((url, link_row.get("publish_date", ""),
-                              link_row.get("source", "")))
-
-    done = state.done_urls()
-    failed = set(state.retryable_urls())
-    if retry_failed:
-        pending = [row for row in link_rows if row[0] in failed]
-    else:
-        pending = [row for row in link_rows if row[0] not in done]
-    if limit is not None:
-        pending = pending[:limit]
-
-    limiter = (_HostLimiter(per_host=per_host, wayback=wayback_max,
-                           host_delay=host_delay, max_rate=max_rate)
-               if workers > 1 else None)
-    if limiter is not None:
-        for record in state.host_stats():
-            limiter.restore_host(record["host"], record["delay"],
-                                 record["concurrency"])
-
-    limits = httpx.Limits(
-        max_connections=max(1, workers + 10),
-        max_keepalive_connections=max(1, workers),
-        keepalive_expiry=25)
     count = ok = 0
     taxonomy = {}
     started = time.monotonic()
     stop_hb = threading.Event()
+    manifest = None
+    export_error = None
+    setup_complete = False
+    link_rows = []
+    pending = []
+    limiter = None
+    params = {}
 
     def _tally(loaded, note):
         nonlocal count, ok
         count += 1
         if loaded:
             ok += 1
-        taxonomy[classify_note(note)] = taxonomy.get(classify_note(note), 0) + 1
+        category = classify_note(note)
+        taxonomy[category] = taxonomy.get(category, 0) + 1
 
     def _heartbeat():
         while not stop_hb.wait(heartbeat_secs):
             extra = ""
-            parked = sorted(_CTX.parked)
+            with _CTX.lock:
+                parked = sorted(_CTX.parked)
             if parked:
                 shown = ", ".join(parked[:3])
                 extra += (f"; parked: {len(parked)} ({shown}"
@@ -1206,84 +1383,209 @@ def fetch_all(links_csv, out_csv, limit=None, workers=None, per_host=2,
             print(f"  ... {count}/{len(pending)} done, "
                   f"{time.monotonic() - started:.0f}s elapsed{extra}")
 
-    if heartbeat_secs:
-        threading.Thread(target=_heartbeat, daemon=True).start()
-    params = {"links_csv": str(links_csv), "out_csv": str(out_csv),
-              "limit": limit, "workers": workers, "per_host": per_host,
-              "host_delay": host_delay, "max_rate": max_rate,
-              "read_timeout": _LIVE_TIMEOUT.read,
-              "curl_cffi": bool(curl_cffi), "retry_failed": retry_failed}
-    manifest = None
+    record_failures = 0
+    last_persist = time.monotonic()
 
     def record_result(url, loaded, text, note):
         """Record one resolved URL in the DB, as it completes."""
+        nonlocal record_failures, last_persist
+        if note == "interrupted":
+            return
         status = ("loaded" if loaded else
                   "failed" if note.startswith("worker failed")
                   else "wayback-retry")
         try:
-            state.record_url(url, status, note, text if loaded else "")
+            applied = state.record_url(
+                url, status, note, text if loaded else "")
         except Exception as e:
-            # A bad DB write must never kill the run (this is the
-            # failure shape that stalled the v3-era queue: a worker
-            # dying on a dependency problem). Log it and move on;
-            # the URL is re-attempted on the next run.
+            record_failures += 1
             print(f"  warning: could not record {url}: {e}")
+            if record_failures >= 5:
+                raise RuntimeError(
+                    "state DB write failed 5 times in a row "
+                    f"(last: {e}); stopping instead of fetching rows "
+                    "that cannot be banked -- fix the DB/disk and "
+                    "re-run, resume loses nothing recorded")
             return
+        record_failures = 0
+        if not applied:
+            # No-downgrade guard kept the banked loaded text.
+            loaded = True
+            note = "live (already banked)"
         _tally(loaded, note)
         if loaded:
             print(f"  [{count}] ok ({note}): {url[:80]}")
         else:
             print(f"  [{count}] deferred ({note}): {url[:80]}")
+        if time.monotonic() - last_persist >= 300:
+            last_persist = time.monotonic()
+            try:
+                _persist_hosts(state, limiter)
+                _save_parked(parked_path)
+                _flush_robots_cache(force=True)
+            except Exception as e:
+                print(f"  warning: periodic persist failed: {e}")
 
     try:
+        _load_parked(parked_path, state, clear_parked=clear_parked)
+        links = pd.read_csv(links_csv, dtype=str).fillna("")
+        for _, link_row in links.iterrows():
+            url = (link_row.get("url") or "").strip()
+            if url:
+                link_rows.append((url, link_row.get("publish_date", ""),
+                                  link_row.get("source", "")))
+        unique_links = {row[0] for row in link_rows}
+        db_count = state.url_count()
+        if (not allow_subset_links and db_count > 1000
+                and len(unique_links) * 2 < db_count):
+            raise RuntimeError(
+                f"links file has {len(unique_links)} unique URLs but "
+                f"the state DB already holds {db_count} outcomes; "
+                f"exporting would shrink {out_csv} to the smaller "
+                f"set. Check --links/--out, or pass "
+                f"--allow-subset-links if the subset is intended")
+        loaded_empty = state.loaded_empty_count()
+        if loaded_empty:
+            print(f"  {loaded_empty} loaded-but-empty row(s) in the DB "
+                  f"(legacy artifact); re-fetching them live")
+        done = state.done_urls()
+        failed = set(state.retryable_urls())
+        if retry_failed:
+            candidates = [row for row in link_rows if row[0] in failed]
+        else:
+            candidates = [row for row in link_rows if row[0] not in done]
+        seen = set()
+        for row in candidates:
+            if row[0] not in seen:
+                seen.add(row[0])
+                pending.append(row)
+        if limit is not None:
+            pending = pending[:limit]
+
+        limiter = _HostLimiter(per_host=per_host, wayback=wayback_max,
+                               host_delay=host_delay, max_rate=max_rate)
+        for record in state.host_stats():
+            limiter.restore_host(record["host"], record["delay"],
+                                 record["concurrency"])
+        params = {"links_csv": str(links_csv), "out_csv": str(out_csv),
+                  "limit": limit, "workers": workers, "per_host": per_host,
+                  "host_delay": host_delay, "max_rate": max_rate,
+                  "read_timeout": _LIVE_TIMEOUT.read,
+                  "curl_cffi": bool(curl_cffi),
+                  "retry_failed": retry_failed,
+                  "clear_parked": clear_parked,
+                  "allow_subset_links": allow_subset_links}
+        setup_complete = True
+        if heartbeat_secs:
+            threading.Thread(target=_heartbeat, daemon=True).start()
+
+        limits = httpx.Limits(
+            max_connections=max(1, workers + 10),
+            max_keepalive_connections=max(1, workers),
+            keepalive_expiry=25)
         with httpx.Client(timeout=_LIVE_TIMEOUT, follow_redirects=True,
                           headers=_request_headers(), trust_env=False,
                           limits=limits) as client:
-            pool = (ThreadPoolExecutor(max_workers=workers)
-                    if workers > 1 else None)
-            try:
-                if pool is None:
-                    for url, _, _ in pending:
-                        loaded, text, note = fetch_text(url, client=client)
-                        record_result(url, loaded, text, note)
-                else:
-                    ordered = _interleave(pending)
-                    jobs = [(row[0], client, limiter) for _, row in ordered]
-                    for url, loaded, text, note in pool.map(_fetch_one, jobs):
-                        record_result(url, loaded, text, note)
-            except KeyboardInterrupt:
-                # Wake every worker out of its pace / backoff sleep at
-                # once, then stop promptly. Completed rows are already
-                # in the DB; the export below saves them.
-                _STOP.set()
-                if pool is not None:
-                    pool.shutdown(wait=False, cancel_futures=True)
-                print("  interrupted -- partial results saved in "
-                      f"{out_csv}")
-                raise
+            if workers == 1:
+                for url, _, _ in pending:
+                    loaded, text, note = fetch_text(
+                        url, client=client, limiter=limiter)
+                    record_result(url, loaded, text, note)
             else:
-                if pool is not None:
+                ordered = _interleave(pending)
+                pool = ThreadPoolExecutor(max_workers=workers)
+                futures = [pool.submit(_fetch_one, (row[0], client, limiter))
+                           for _, row in ordered]
+                recorded = set()
+                try:
+                    for future in futures:
+                        url, loaded, text, note = future.result()
+                        recorded.add(url)
+                        record_result(url, loaded, text, note)
+                except BaseException:
+                    # Stop promptly without abandoning running workers:
+                    # wake pace sleeps, cancel everything not started,
+                    # wait for the handful already running (bounded by
+                    # request timeouts), then record what finished.
+                    # State is only closed after this, in the finally.
+                    _STOP.set()
+                    for future in futures:
+                        future.cancel()
+                    while True:
+                        try:
+                            pool.shutdown(wait=True, cancel_futures=True)
+                            break
+                        except KeyboardInterrupt:
+                            print("  finishing in-flight requests; "
+                                  "recorded rows are safe")
+                    for future in futures:
+                        if future.cancelled() or not future.done():
+                            continue
+                        try:
+                            url, loaded, text, note = future.result()
+                        except Exception:
+                            continue
+                        if url not in recorded:
+                            recorded.add(url)
+                            try:
+                                record_result(url, loaded, text, note)
+                            except RuntimeError:
+                                pass  # DB is failing; original error wins
+                    raise
+                else:
                     pool.shutdown(wait=True)
+    except KeyboardInterrupt:
+        _STOP.set()
+        print(f"  interrupted -- partial results saved in {out_csv}")
+        raise
     finally:
         stop_hb.set()
-        try:
-            _persist_hosts(state, limiter)
-        except Exception as e:
-            print(f"  warning: could not persist host stats: {e}")
-        try:
-            _save_parked(parked_path)
-        except Exception as e:
-            print(f"  warning: could not save parked hosts: {e}")
-        try:
-            export_texts_csv(state, link_rows, out)
-        except Exception as e:
-            print(f"  warning: could not export {out_csv}: {e}")
-        try:
-            manifest = _write_manifest(manifest_path, params, count, ok,
-                                       taxonomy, started, limiter)
-        except Exception as e:
-            print(f"  warning: could not write manifest: {e}")
-        state.close()
+        if setup_complete:
+            # A second Ctrl+C must not skip cleanup: ignore SIGINT
+            # while persisting/exporting/closing, then restore it.
+            old_handler = None
+            try:
+                old_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
+            except (ValueError, OSError):
+                old_handler = None
+            try:
+                try:
+                    _persist_hosts(state, limiter)
+                except Exception as e:
+                    print(f"  warning: could not persist host stats: {e}")
+                try:
+                    _save_parked(parked_path)
+                except Exception as e:
+                    print(f"  warning: could not save parked hosts: {e}")
+                try:
+                    _flush_robots_cache(force=True)
+                except Exception as e:
+                    print(f"  warning: could not save robots cache: {e}")
+                try:
+                    export_texts_csv(state, link_rows, out)
+                except Exception as e:
+                    export_error = e
+                    print(f"  ERROR: could not export {out_csv}: {e} "
+                          f"(state DB is intact; re-run to re-export)")
+                try:
+                    manifest = _write_manifest(
+                        manifest_path, params, count, ok, taxonomy,
+                        started, limiter)
+                except Exception as e:
+                    print(f"  warning: could not write manifest: {e}")
+            finally:
+                state.close()
+                if old_handler is not None:
+                    try:
+                        signal.signal(signal.SIGINT, old_handler)
+                    except (ValueError, OSError):
+                        pass
+        else:
+            state.close()
+    if export_error is not None:
+        raise RuntimeError(
+            f"export of {out_csv} failed: {export_error} "
+            f"(state DB is intact; re-run to re-export)")
     print(f"fetched {count} new links, {ok} with usable text")
     if manifest is not None:
         print(f"  manifest: {manifest_path} "
@@ -1305,15 +1607,13 @@ def main():
                              "measured knee; 1 is sequential)")
     parser.add_argument("--per-host", type=int, default=2,
                         help="max concurrent requests to one website "
-                             "(default 2; only matters with --workers > 1)")
+                             "(default 2)")
     parser.add_argument("--per-host-delay", type=float, default=1.0,
                         help="minimum seconds between two requests to the "
-                             "same website (default 1.0; 0 for none; only "
-                             "matters with --workers > 1)")
+                             "same website (default 1.0; 0 for none)")
     parser.add_argument("--max-rate", type=float, default=20,
                         help="max requests per second across all websites "
-                             "(default 20; 0 for no cap; only matters with "
-                             "--workers > 1)")
+                             "(default 20; 0 for no cap)")
     parser.add_argument("--read-timeout", type=float, default=None,
                         help="live read timeout in seconds (default 8; "
                              "timeouts consumed ~55%% of worker-seconds "
@@ -1327,17 +1627,39 @@ def main():
                         help="re-attempt only rows previously recorded "
                              "FAILED (or wayback-retry / archive-deferred) "
                              "instead of resuming past them")
+    parser.add_argument("--clear-parked", action="store_true",
+                        help="unpark every parked host before fetching "
+                             "(legacy parks otherwise never expire)")
+    parser.add_argument("--allow-subset-links", action="store_true",
+                        help="allow a links file much smaller than the "
+                             "state DB (export shrinks to the subset)")
     args = parser.parse_args()
     if args.workers is not None and args.workers < 1:
         parser.error("--workers must be >= 1")
     if args.per_host < 1:
         parser.error("--per-host must be >= 1")
-    fetch_all(args.links, args.out, limit=args.limit, workers=args.workers,
-              per_host=args.per_host, host_delay=args.per_host_delay,
-              max_rate=args.max_rate, curl_cffi=args.curl_cffi,
-              retry_failed=args.retry_failed,
-              read_timeout=args.read_timeout)
+    if args.per_host_delay < 0:
+        parser.error("--per-host-delay must be >= 0")
+    if args.max_rate < 0:
+        parser.error("--max-rate must be >= 0")
+    if args.limit is not None and args.limit < 0:
+        parser.error("--limit must be >= 0")
+    if args.read_timeout is not None and args.read_timeout <= 0:
+        parser.error("--read-timeout must be > 0")
+    try:
+        fetch_all(args.links, args.out, limit=args.limit,
+                  workers=args.workers, per_host=args.per_host,
+                  host_delay=args.per_host_delay, max_rate=args.max_rate,
+                  curl_cffi=args.curl_cffi,
+                  retry_failed=args.retry_failed,
+                  read_timeout=args.read_timeout,
+                  clear_parked=args.clear_parked,
+                  allow_subset_links=args.allow_subset_links)
+    except (RuntimeError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
