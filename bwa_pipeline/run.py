@@ -275,7 +275,7 @@ def archive_filter(data_dir, retry_deferred=False, links=None,
 
 def archive(data_dir, limit, workers=None, archive_rate=None,
             archive_api=None, retry_deferred=False, links=None,
-            plan=None, tiers=None):
+            plan=None, tiers=None, ride_out=False):
     """Wayback pass (v4 Stage 2) over the live pass's deferred rows.
 
     A separate, long job: run it after the live pass, from any
@@ -299,6 +299,12 @@ def archive(data_dir, limit, workers=None, archive_rate=None,
         args += ["--archive-api", archive_api]
     if retry_deferred:
         args += ["--retry-deferred"]
+    if plan:
+        args += ["--plan", plan]
+    if tiers:
+        args += ["--tiers", tiers]
+    if ride_out:
+        args += ["--ride-out"]
     run_stage("archive.py", *args)
 
 
@@ -468,6 +474,13 @@ def main():
     common.add_argument("--tiers", default=argparse.SUPPRESS,
                         help="archive stage only: plan tiers, e.g. "
                              "now,next or audit")
+    common.add_argument("--ride-out", action="store_true",
+                        default=argparse.SUPPRESS,
+                        help="archive stage only: long-run mode -- "
+                             "wait out circuit-breaker cooldowns "
+                             "in-process and probe archive.org again "
+                             "instead of exiting, until the queue is "
+                             "done or you press Ctrl+C")
     common.add_argument("--no-model", action="store_true",
                         default=argparse.SUPPRESS,
                         help="archive-filter stage only: URL rules "
@@ -541,7 +554,8 @@ def main():
         "read_timeout": None, "archive_workers": None,
         "archive_rate": None, "archive_api": None, "curl_cffi": True,
         "chunk_size": 2000, "wayback_max": 3, "slim": False,
-        "plan": None, "tiers": None, "no_model": False,
+        "plan": None, "tiers": None, "ride_out": False,
+        "no_model": False,
         "audit_size": None, "seed": None,
     }
     for name, value in defaults.items():
@@ -579,7 +593,8 @@ def main():
                                    args.archive_api,
                                    args.retry_deferred or args.retry_failed,
                                    links=args.links, plan=args.plan,
-                                   tiers=args.tiers),
+                                   tiers=args.tiers,
+                                   ride_out=args.ride_out),
         "extract": lambda: extract(data_dir, args.limit),
         "dedupe": lambda: dedupe(data_dir, model=args.model,
                                  threshold=args.threshold,

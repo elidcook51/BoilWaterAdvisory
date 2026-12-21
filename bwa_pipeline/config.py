@@ -81,8 +81,10 @@ ARCHIVE_API = "cdx"        # snapshot-availability API: "cdx" or
 # CDX/snapshot failures, or an error rate above BREAKER_MAX_ERROR_RATE
 # over the last BREAKER_WINDOW lookups. While open, zero archive
 # requests are sent and no new work is submitted; unattempted URLs
-# keep their DB status and stay queued for a later run. Cooldown
-# doubles after each failed half-open probe, capped.
+# keep their DB status and stay queued. Cooldown doubles after each
+# failed half-open probe, capped. A plain run exits when the breaker
+# opens; --ride-out waits the cooldown out in-process instead, and
+# no single wait runs longer than BREAKER_MAX_COOLDOWN_SECS.
 BREAKER_MAX_CONSECUTIVE = 10
 BREAKER_WINDOW = 50
 BREAKER_MAX_ERROR_RATE = 0.5

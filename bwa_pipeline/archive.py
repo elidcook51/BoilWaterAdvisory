@@ -1,4 +1,4 @@
-"""Archive pass: recover deferred URLs from the Wayback Machine (v6.1).
+"""Archive pass: recover deferred URLs from the Wayback Machine (v6.2).
 
 This is a SEPARATE command from the live pass. It works over the rows
 the live pass deferred (status wayback-retry in the state DB) and only
@@ -34,6 +34,19 @@ state DB, so it survives across runs. There is no sleep for
 Retry-After anywhere in a worker, and no not_before/pause path for
 archive.org at all: a host that 429s on essentially every lookup
 needs a breaker, not a delay.
+
+Long runs can pass --ride-out. Archive.org throttled the 2026-12-21
+filtered run after a few minutes at 1 request/second, and the v6.1
+exit-then-rerun cycle needs a person at the keyboard every time.
+With --ride-out the process waits out the cooldown in-process when
+the breaker opens -- mid-run or at startup -- then submits exactly
+one probe URL. Success resumes the same queue where it left off;
+failure waits through the doubled cooldown (still capped at two
+hours) and probes again, for as long as it takes. No requests are
+sent while the breaker is open, recovered rows keep landing in the
+state DB as they finish, and texts.csv is still exported only once,
+at the end or on Ctrl+C. Without the flag the behavior is exactly
+the v6.1 one described above.
 
 The --archive-api available option uses the wayback/available
 endpoint instead of CDX. From the sandbox it answered 17/17 HTTP 200
@@ -86,6 +99,14 @@ def _snapshot_timeout():
     return getattr(config, "SNAPSHOT_TIMEOUT", 15)
 
 
+def _stamp(when=None):
+    """Local timestamp for ride-out log lines, so a terminal checked
+    the next morning shows when each wait and probe happened."""
+    return time.strftime("%Y-%m-%d %H:%M:%S",
+                         time.localtime(when if when is not None
+                                        else time.time()))
+
+
 class CircuitBreaker:
     """Fail-fast breaker for one dependency (archive.org).
 
@@ -117,6 +138,7 @@ class CircuitBreaker:
         self.recent = deque(maxlen=window)
         self.opened_at = None
         self.last_error = ""
+        self.trips = 0  # trips this run only; never persisted
         self.version = 0  # bumps on every recorded outcome/transition
         self._probe_in_flight = False
         self._probe_owner = None
@@ -170,6 +192,16 @@ class CircuitBreaker:
             return (self.state == "open" and self.opened_at is not None
                     and time.time() - self.opened_at >= self.cooldown)
 
+    def reopen_gone_probe(self):
+        """Re-open a half-open breaker whose probe died without
+        recording an outcome (an exception inside the worker). Only
+        call this when no request can still be in flight; the ride-out
+        wait is the one place that knows that for sure. Without it the
+        breaker would stay half-open forever and admit nothing."""
+        with self._lock:
+            if self.state == "half-open":
+                self._trip_locked(self.last_error)
+
     def allow(self, recheck=False):
         """True when a request may be sent (closed, or the half-open probe).
 
@@ -196,6 +228,7 @@ class CircuitBreaker:
 
     def _trip_locked(self, error=""):
         self.state = "open"
+        self.trips += 1
         self.opened_at = time.time()
         self._probe_in_flight = False
         self._probe_owner = None
@@ -652,7 +685,7 @@ def _archive_all_locked(links_csv, out_csv, limit=None, workers=None,
                         available_base=AVAILABLE_BASE,
                         archive_base=ARCHIVE_BASE,
                         allow_subset_links=False, plan_csv=None,
-                        tiers=None):
+                        tiers=None, ride_out=False):
     """The archive run itself; archive_all holds the output lock.
 
     Returns (attempted, loaded), counting persisted outcomes only.
@@ -665,6 +698,14 @@ def _archive_all_locked(links_csv, out_csv, limit=None, workers=None,
     the cooldown has elapsed; --retry-deferred additionally retries
     deterministic snapshot failures. When the breaker is open at the
     start (cooldown not elapsed), no archive request is sent at all.
+
+    ride_out=True keeps the process alive across breaker trips: it
+    waits out the cooldown, submits one probe URL, and either resumes
+    the same queue or waits through the doubled cooldown. The queue,
+    the order, and the single export in the finally are unchanged, so
+    a ride-out run that trips twenty times still exports texts.csv
+    exactly once. Ctrl+C during a wait takes the normal interrupt
+    path, with every recorded row already in the state DB.
     """
     if workers is None:
         workers = getattr(config, "ARCHIVE_WORKERS", 4)
@@ -717,6 +758,10 @@ def _archive_all_locked(links_csv, out_csv, limit=None, workers=None,
     pending = []
     breaker = None
     last_breaker_version = -1
+    ride_waits = 0
+    ride_wait_secs = 0.0
+    ride_probes = 0
+    waiting_until = None  # wall-clock probe time, while a wait runs
 
     def _persist_breaker():
         nonlocal last_breaker_version
@@ -762,9 +807,66 @@ def _archive_all_locked(links_csv, out_csv, limit=None, workers=None,
 
     def _heartbeat():
         while not stop_hb.wait(heartbeat_secs):
-            print(f"  ... archive {count}/{len(pending)} done, "
-                  f"{time.monotonic() - started:.0f}s elapsed, "
-                  f"breaker={breaker.state if breaker else '?'}")
+            line = (f"  ... archive {count}/{len(pending)} done, "
+                    f"{time.monotonic() - started:.0f}s elapsed, "
+                    f"breaker={breaker.state if breaker else '?'}")
+            if waiting_until is not None:
+                line += (f", ride-out waiting to probe at "
+                         f"{_stamp(waiting_until)}")
+            print(line, flush=True)
+
+    def _wait_out_cooldown():
+        """Ride-out only: sleep until the breaker owes us a probe.
+
+        Call this only when nothing is in flight. The cooldown is
+        clamped to the existing cap first, so even a huge
+        --breaker-cooldown (or a persisted one) never parks the run
+        for more than BREAKER_MAX_COOLDOWN_SECS at a stretch; a failed
+        probe simply earns another capped wait. The breaker goes to
+        the DB before the sleep, so a crash or reboot during a wait
+        leaves a later run with the right opened-at time instead of a
+        fresh burst of requests. Sleeping in short slices keeps
+        Ctrl+C prompt on Windows as well as Linux.
+        """
+        nonlocal ride_waits, ride_wait_secs, waiting_until
+        nonlocal last_breaker_version
+        breaker.reopen_gone_probe()
+        if breaker.state == "closed":
+            return
+        if breaker.opened_at is None:
+            breaker.opened_at = time.time()  # corrupt persisted state
+        if breaker.cooldown > breaker.max_cooldown:
+            breaker.cooldown = breaker.max_cooldown
+        last_breaker_version = -1  # last_error may not be persisted yet
+        try:
+            _persist_breaker()
+        except Exception as e:
+            print(f"  warning: could not persist breaker state: {e}")
+        remaining = breaker.opened_at + breaker.cooldown - time.time()
+        if remaining <= 0:
+            return
+        ride_waits += 1
+        waiting_until = breaker.opened_at + breaker.cooldown
+        print(f"  [{_stamp()}] archive breaker OPEN (cooldown "
+              f"{breaker.cooldown:g}s, last error: {breaker.last_error}); "
+              f"ride-out is waiting {remaining:.0f}s and will probe at "
+              f"{_stamp(waiting_until)}, with "
+              f"{len(pending) - finished:,} of {len(pending):,} queued "
+              f"URLs still to do. Recorded rows are saved in the DB; "
+              f"Ctrl+C stops the run.", flush=True)
+        wait_started = time.monotonic()
+        try:
+            while True:
+                remaining = (breaker.opened_at + breaker.cooldown
+                             - time.time())
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.5, remaining))
+        finally:
+            # Count a wait Ctrl+C cut short too; the manifest should
+            # say where the time actually went.
+            ride_wait_secs += time.monotonic() - wait_started
+            waiting_until = None
 
     try:
         links = pd.read_csv(links_csv, dtype=str).fillna("")
@@ -838,11 +940,18 @@ def _archive_all_locked(links_csv, out_csv, limit=None, workers=None,
         if heartbeat_secs:
             threading.Thread(target=_heartbeat, daemon=True).start()
 
+        if pending and breaker.cooling_down() and ride_out:
+            # Started during a cooldown a previous run earned. Wait it
+            # out, then fall through: the submission window owes the
+            # breaker exactly one probe, same as after a mid-run trip.
+            _wait_out_cooldown()
         if pending and breaker.cooling_down():
             # Breaker open and still cooling down: zero archive
             # requests, everything stays deferred, exit quickly. The
             # rows keep their status, so a rerun after the cooldown
-            # picks them up (no --retry-deferred needed).
+            # picks them up (no --retry-deferred needed). In ride-out
+            # mode the wait above has already run the clock out, so
+            # this is the plain v6.1 exit.
             print(f"  archive breaker OPEN (cooldown "
                   f"{breaker.cooldown:.1f}s, last error: "
                   f"{breaker.last_error}); leaving {len(pending)} "
@@ -886,7 +995,7 @@ def _archive_all_locked(links_csv, out_csv, limit=None, workers=None,
                     # left it half-open), submit nothing at all. That
                     # is the whole fix for the run that "attempted"
                     # 1.8 million URLs after an early trip.
-                    nonlocal next_index
+                    nonlocal next_index, ride_probes
                     while len(futures) < window:
                         if not blocked and next_index >= len(pending):
                             return
@@ -898,11 +1007,34 @@ def _archive_all_locked(links_csv, out_csv, limit=None, workers=None,
                         else:
                             item = pending[next_index]
                             next_index += 1
+                        if ride_out and breaker.state != "closed":
+                            # The one half-open probe the breaker owes
+                            # us. The loop can't add a second URL: the
+                            # window is no longer empty.
+                            ride_probes += 1
+                            print(f"  [{_stamp()}] ride-out: cooldown "
+                                  f"over, probing archive.org with one "
+                                  f"URL ({len(pending) - finished:,} "
+                                  f"still queued)", flush=True)
                         futures.append((item, pool.submit(_one, item)))
 
                 _fill_window()
                 try:
-                    while futures:
+                    while futures or (ride_out and (blocked or next_index
+                                                    < len(pending))):
+                        if not futures:
+                            # The breaker opened and the in-flight
+                            # window has drained, which is where a
+                            # plain run stops. Ride-out waits here,
+                            # with blocked URLs still at the front of
+                            # the line and next_index untouched, so the
+                            # probe and everything after it resume the
+                            # same queue in the same order.
+                            _wait_out_cooldown()
+                            _fill_window()
+                            if not futures:
+                                time.sleep(0.1)  # clock moved; recheck
+                            continue
                         item, future = futures.popleft()
                         url, status, note, text = future.result()
                         if note in BREAKER_BLOCKED_NOTES:
@@ -989,6 +1121,7 @@ def _archive_all_locked(links_csv, out_csv, limit=None, workers=None,
                                "cdx_timeout": cdx_timeout,
                                "snapshot_timeout": snapshot_timeout,
                                "retry_deferred": retry_deferred,
+                               "ride_out": ride_out,
                                "allow_subset_links": allow_subset_links,
                                "plan_csv": str(plan_csv) if plan_csv else None,
                                "tiers": (sorted(selected_tiers)
@@ -1005,6 +1138,16 @@ def _archive_all_locked(links_csv, out_csv, limit=None, workers=None,
                                "elapsed_secs": round(
                                    time.monotonic() - started, 1)},
                     "breaker": breaker.to_dict() if breaker else {},
+                    # Trips count this run's transitions to open, failed
+                    # probes included. A run that starts during a
+                    # cooldown a previous run earned can therefore show
+                    # a wait with no trip of its own.
+                    "ride_out": {"enabled": ride_out,
+                                 "breaker_trips": (breaker.trips
+                                                   if breaker else 0),
+                                 "waits": ride_waits,
+                                 "wait_secs": round(ride_wait_secs, 1),
+                                 "probes": ride_probes},
                     "taxonomy": dict(sorted(taxonomy.items())),
                 }
                 try:
@@ -1033,6 +1176,10 @@ def _archive_all_locked(links_csv, out_csv, limit=None, workers=None,
                f"{deferred} deferred")
     if left:
         summary += f", {left} left queued"
+    if ride_out and (ride_waits or ride_probes):
+        summary += (f"; ride-out: {breaker.trips if breaker else 0} "
+                    f"breaker trip(s), {ride_waits} wait(s) totaling "
+                    f"{ride_wait_secs:.0f}s, {ride_probes} probe(s)")
     if breaker is not None and breaker.state != "closed":
         summary += (f" (breaker={breaker.state}, cooldown "
                     f"{breaker.cooldown:g}s, last error: "
@@ -1072,6 +1219,17 @@ def main():
                         help="seconds the breaker stays open after "
                              "tripping (default 600; doubles per failed "
                              "probe, cap 2h)")
+    parser.add_argument("--ride-out", action="store_true",
+                        help="long-run mode: when the circuit breaker "
+                             "opens, wait out the cooldown in-process "
+                             "and send one probe URL instead of exiting, "
+                             "then resume the same queue (a failed probe "
+                             "waits through the doubled cooldown, cap "
+                             "2h, and probes again). The run continues "
+                             "until the queue is done or you press "
+                             "Ctrl+C; rows are saved to the DB as they "
+                             "finish and texts.csv exports once at the "
+                             "end")
     parser.add_argument("--plan", default=None,
                         help="archive plan CSV from archive_filter.py; "
                              "the plan is intersected with the current "
@@ -1116,7 +1274,12 @@ def main():
                     cdx_base=args.cdx_base,
                     available_base=args.available_base,
                     archive_base=args.archive_base,
-                    plan_csv=args.plan, tiers=args.tiers)
+                    plan_csv=args.plan, tiers=args.tiers,
+                    ride_out=args.ride_out)
+    except KeyboardInterrupt:
+        print("interrupted; recorded rows are saved in the state DB, "
+              "and a rerun resumes the queue", file=sys.stderr)
+        return 130
     except (RuntimeError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
