@@ -4,7 +4,8 @@ Run one stage on its own or the whole pipeline:
     python run.py discover
     python run.py prune
     python run.py fetch
-    python run.py archive
+    python run.py archive-filter
+    python run.py archive --plan data/texts_archive_plan.csv --tiers now,next
     python run.py extract
     python run.py dedupe
     python run.py full
@@ -255,8 +256,26 @@ def fetch(data_dir, limit, workers=20, per_host=2, wayback_max=3,
     run_stage("fetch.py", *args)
 
 
+def archive_filter(data_dir, retry_deferred=False, links=None,
+                   no_model=False, audit_size=None, seed=None):
+    """Rank the current Wayback queue without changing the state DB."""
+    links_file = resolve_links(data_dir, links)
+    print(f"archive-filter: using links file {links_file}")
+    args = ["--links", links_file, "--out", data_dir / "texts.csv"]
+    if retry_deferred:
+        args.append("--retry-deferred")
+    if no_model:
+        args.append("--no-model")
+    if audit_size is not None:
+        args += ["--audit-size", audit_size]
+    if seed is not None:
+        args += ["--seed", seed]
+    run_stage("archive_filter.py", *args)
+
+
 def archive(data_dir, limit, workers=None, archive_rate=None,
-            archive_api=None, retry_deferred=False, links=None):
+            archive_api=None, retry_deferred=False, links=None,
+            plan=None, tiers=None):
     """Wayback pass (v4 Stage 2) over the live pass's deferred rows.
 
     A separate, long job: run it after the live pass, from any
@@ -443,6 +462,23 @@ def main():
                         default=argparse.SUPPRESS,
                         help="archive stage only: snapshot-availability "
                              "API (default cdx)")
+    common.add_argument("--plan", default=argparse.SUPPRESS,
+                        help="archive stage only: plan CSV from "
+                             "archive_filter.py")
+    common.add_argument("--tiers", default=argparse.SUPPRESS,
+                        help="archive stage only: plan tiers, e.g. "
+                             "now,next or audit")
+    common.add_argument("--no-model", action="store_true",
+                        default=argparse.SUPPRESS,
+                        help="archive-filter stage only: URL rules "
+                             "without the local training sample")
+    common.add_argument("--audit-size", type=int,
+                        default=argparse.SUPPRESS,
+                        help="archive-filter stage only: bulk/skip "
+                             "audit URLs to flag (default 6000)")
+    common.add_argument("--seed", type=int, default=argparse.SUPPRESS,
+                        help="archive-filter stage only: deterministic "
+                             "training/audit seed")
     common.add_argument("--curl-cffi", action=argparse.BooleanOptionalAction,
                         default=argparse.SUPPRESS,
                         help="fetch stage only: try curl_cffi "
@@ -478,6 +514,8 @@ def main():
     sub.add_parser("fetch", parents=[common],
                    help="download article text for each link (live only; "
                    "reads links_pruned.csv when present)")
+    sub.add_parser("archive-filter", parents=[common],
+                   help="rank the current Wayback queue into tiers")
     sub.add_parser("archive", parents=[common],
                    help="recover deferred URLs from the Wayback Machine")
     sub.add_parser("extract", parents=[common],
@@ -503,6 +541,8 @@ def main():
         "read_timeout": None, "archive_workers": None,
         "archive_rate": None, "archive_api": None, "curl_cffi": True,
         "chunk_size": 2000, "wayback_max": 3, "slim": False,
+        "plan": None, "tiers": None, "no_model": False,
+        "audit_size": None, "seed": None,
     }
     for name, value in defaults.items():
         if not hasattr(args, name):
@@ -530,11 +570,16 @@ def main():
                                args.curl_cffi, args.chunk_size,
                                args.retry_failed, args.read_timeout,
                                links=args.links),
+        "archive-filter": lambda: archive_filter(
+            data_dir, retry_deferred=args.retry_deferred,
+            links=args.links, no_model=args.no_model,
+            audit_size=args.audit_size, seed=args.seed),
         "archive": lambda: archive(data_dir, args.limit,
                                    args.archive_workers, args.archive_rate,
                                    args.archive_api,
                                    args.retry_deferred or args.retry_failed,
-                                   links=args.links),
+                                   links=args.links, plan=args.plan,
+                                   tiers=args.tiers),
         "extract": lambda: extract(data_dir, args.limit),
         "dedupe": lambda: dedupe(data_dir, model=args.model,
                                  threshold=args.threshold,

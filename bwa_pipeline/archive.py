@@ -1,4 +1,4 @@
-"""Archive pass: recover deferred URLs from the Wayback Machine (v5).
+"""Archive pass: recover deferred URLs from the Wayback Machine (v6.1).
 
 This is a SEPARATE command from the live pass. It works over the rows
 the live pass deferred (status wayback-retry in the state DB) and only
@@ -22,9 +22,11 @@ toward tripping it.
 Circuit breaker (the core of this command): the breaker trips after
 10 consecutive lookup/snapshot failures, or an error rate above 50%
 over the last 50 lookups, whichever comes first. While open, ZERO
-archive requests are sent: every remaining queued URL is left
-deferred and the command exits 0 within seconds, with a manifest that
-says the breaker is open. After a 10-minute cooldown the next run
+archive requests are sent, and the run stops submitting work instead
+of walking the rest of the queue: in-flight requests finish and record
+their real outcomes, every unattempted URL keeps the DB status it
+already had, and the summary and manifest report attempted and
+left-queued counts separately. After a 10-minute cooldown the next run
 makes a single half-open probe lookup: success closes the breaker and
 the queue resumes; failure re-opens it with a doubled cooldown (cap
 2 hours) and the run exits again. Breaker state is persisted in the
@@ -160,6 +162,13 @@ class CircuitBreaker:
         with self._lock:
             return (self.state == "open" and self.opened_at is not None
                     and time.time() - self.opened_at < self.cooldown)
+
+    def probe_due(self):
+        """True when the breaker is open but the cooldown has elapsed,
+        so exactly one half-open probe may be submitted."""
+        with self._lock:
+            return (self.state == "open" and self.opened_at is not None
+                    and time.time() - self.opened_at >= self.cooldown)
 
     def allow(self, recheck=False):
         """True when a request may be sent (closed, or the half-open probe).
@@ -298,7 +307,9 @@ def _cdx_lookup(client, url, breaker, limiter, cdx_base, timeout,
     last_status, last_error = "cdx_error", ""
     for attempt in range(2):
         if not _admit(breaker, limiter, retry=attempt > 0):
-            return None, "breaker_open"
+            # A blocked retry still sent one real request, so report
+            # that failure; only a never-admitted lookup is unattempted.
+            return None, last_status if attempt else "breaker_open"
         try:
             resp = client.get(cdx_base, params={
                 "url": url, "output": "json",
@@ -384,7 +395,7 @@ def _available_lookup(client, url, publish_date, breaker, limiter,
     last_status, last_error = "available_error", ""
     for attempt in range(2):
         if not _admit(breaker, limiter, retry=attempt > 0):
-            return None, "breaker_open"
+            return None, last_status if attempt else "breaker_open"
         try:
             resp = client.get(available_base, params=params,
                               timeout=timeout, follow_redirects=True)
@@ -548,6 +559,73 @@ def _archive_one(url, publish_date, client, breaker, limiter, api,
         return url, "archive-deferred", f"worker failed: {e}", ""
 
 
+# Notes _archive_one returns when the breaker refused the request
+# that would have decided the URL. These are not outcomes: the caller
+# never records them, so the URL keeps its previous DB status and a
+# later run queues it again exactly as before.
+BREAKER_BLOCKED_NOTES = {"breaker_open", "breaker open"}
+
+PLAN_TIER_ORDER = {"now": 0, "next": 1, "bulk": 2, "skip": 3}
+
+
+def _parse_tiers(tiers):
+    """Normalize --tiers into a set. "audit" is a pseudo-tier for the
+    deterministic bulk/skip audit sample; "all" means every real tier."""
+    if tiers is None:
+        return {"now", "next"}
+    if isinstance(tiers, str):
+        tiers = [part.strip().lower() for part in tiers.split(",")]
+    result = {tier for tier in tiers if tier}
+    if "all" in result:
+        result.remove("all")
+        result.update(PLAN_TIER_ORDER)
+    unknown = result - set(PLAN_TIER_ORDER) - {"audit"}
+    if unknown or not result:
+        raise ValueError(
+            "--tiers must be a comma-separated subset of "
+            "now,next,bulk,skip,audit,all")
+    return result
+
+
+def _read_plan(plan_csv, tiers):
+    """Stream an archive plan and keep only the selected rows.
+
+    Returns ({url: (tier, score)}, counts). The caller intersects the
+    result with the state DB's current queue, so a plan stays safe to
+    reuse after an unfiltered or partly filtered archive run has
+    already resolved some of its URLs.
+    """
+    selected = {}
+    counts = {"plan_rows": 0, "plan_selected": 0, "plan_duplicates": 0}
+    with open(plan_csv, newline="", encoding="utf-8-sig",
+              errors="replace") as f:
+        reader = csv.DictReader(f)
+        required = {"url", "tier", "score"}
+        if not required.issubset(reader.fieldnames or []):
+            raise RuntimeError(
+                f"archive plan {plan_csv} needs url, tier, and score "
+                "columns; regenerate it with archive_filter.py")
+        for row in reader:
+            counts["plan_rows"] += 1
+            url = (row.get("url") or "").strip()
+            tier = (row.get("tier") or "").strip().lower()
+            audit = str(row.get("audit_sample") or "0").strip() == "1"
+            if not url or tier not in PLAN_TIER_ORDER:
+                continue
+            if tier not in tiers and not ("audit" in tiers and audit):
+                continue
+            if url in selected:
+                counts["plan_duplicates"] += 1
+                continue
+            try:
+                score = float(row.get("score") or 0)
+            except ValueError:
+                score = 0.0
+            selected[url] = (tier, score)
+    counts["plan_selected"] = len(selected)
+    return selected, counts
+
+
 def archive_all(*args, **kwargs):
     """Run the archive pass over the live pass's deferred rows.
 
@@ -573,10 +651,14 @@ def _archive_all_locked(links_csv, out_csv, limit=None, workers=None,
                         breaker_cooldown=None, cdx_base=CDX_BASE,
                         available_base=AVAILABLE_BASE,
                         archive_base=ARCHIVE_BASE,
-                        allow_subset_links=False):
+                        allow_subset_links=False, plan_csv=None,
+                        tiers=None):
     """The archive run itself; archive_all holds the output lock.
 
     Returns (attempted, loaded), counting persisted outcomes only.
+    A mid-run breaker trip stops new submissions once the in-flight
+    window drains; unattempted URLs keep their DB status and show up
+    in the manifest as left_queued, never as deferred.
     Rows are recorded in the same state DB as the live pass, and
     texts.csv is re-rendered from the DB in input order at the end.
     Breaker/lookup-deferred rows are picked up by a normal rerun once
@@ -610,6 +692,8 @@ def _archive_all_locked(links_csv, out_csv, limit=None, workers=None,
         raise ValueError("breaker_cooldown must be >= 0")
     if heartbeat_secs is not None and heartbeat_secs < 0:
         raise ValueError("heartbeat_secs must be >= 0")
+    if tiers is not None and not plan_csv:
+        raise ValueError("--tiers needs --plan")
 
     out = Path(out_csv)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -618,8 +702,11 @@ def _archive_all_locked(links_csv, out_csv, limit=None, workers=None,
     state = RunState(state_path)
 
     count = loaded = deferred = no_snapshot = 0
+    finished = 0  # URLs with a real outcome, persisted or not
     record_failures = 0
     skipped_not_in_links = 0
+    plan_counts = {}
+    selected_tiers = _parse_tiers(tiers) if plan_csv else None
     taxonomy = {}
     started = time.monotonic()
     stop_hb = threading.Event()
@@ -641,6 +728,8 @@ def _archive_all_locked(links_csv, out_csv, limit=None, workers=None,
     def record_result(url, status, note, text):
         """Record one archive outcome; summary counts persisted rows."""
         nonlocal count, loaded, deferred, no_snapshot, record_failures
+        nonlocal finished
+        finished += 1
         try:
             state.record_url(url, status, note,
                              text if status == "loaded" else "")
@@ -695,16 +784,40 @@ def _archive_all_locked(links_csv, out_csv, limit=None, workers=None,
                 f"set. Check --links/--out, or pass "
                 f"--allow-subset-links if the subset is intended")
         by_url = {url: publish_date for url, publish_date, _ in link_rows}
-        queued = state.wayback_queue(retry_deferred=retry_deferred)
-        seen = set()
-        for url in queued:
-            if url in seen:
-                continue
-            seen.add(url)
-            if url in by_url:
-                pending.append((url, by_url[url]))
-            else:
-                skipped_not_in_links += 1
+        queued = list(dict.fromkeys(
+            state.wayback_queue(retry_deferred=retry_deferred)))
+        if plan_csv:
+            selected, plan_counts = _read_plan(plan_csv, selected_tiers)
+            current = set(queued)
+            ranked = []
+            for url, (tier, score) in selected.items():
+                if url not in current:
+                    # Loaded, no-snapshot, or otherwise resolved since
+                    # the plan was made. This is expected after an
+                    # overnight unfiltered run, not an error.
+                    plan_counts["plan_stale_or_resolved"] = (
+                        plan_counts.get("plan_stale_or_resolved", 0) + 1)
+                elif url not in by_url:
+                    skipped_not_in_links += 1
+                else:
+                    ranked.append((PLAN_TIER_ORDER[tier], -score, url))
+            ranked.sort()
+            pending = [(url, by_url[url]) for _, _, url in ranked]
+            plan_counts["current_queue"] = len(queued)
+            plan_counts["queued_not_selected"] = (
+                len(queued) - len(pending) - skipped_not_in_links)
+            plan_counts["pending_after_intersection"] = len(pending)
+            print(f"  archive plan: {len(pending):,} of "
+                  f"{len(queued):,} currently queued URLs selected "
+                  f"({','.join(sorted(selected_tiers))}); "
+                  f"{plan_counts.get('plan_stale_or_resolved', 0):,} "
+                  "planned URLs were already resolved")
+        else:
+            for url in queued:
+                if url in by_url:
+                    pending.append((url, by_url[url]))
+                else:
+                    skipped_not_in_links += 1
         if skipped_not_in_links:
             print(f"  warning: {skipped_not_in_links} queued archive "
                   f"URL(s) are absent from the links file and were "
@@ -732,10 +845,8 @@ def _archive_all_locked(links_csv, out_csv, limit=None, workers=None,
             # picks them up (no --retry-deferred needed).
             print(f"  archive breaker OPEN (cooldown "
                   f"{breaker.cooldown:.1f}s, last error: "
-                  f"{breaker.last_error}); deferring {len(pending)} "
-                  f"rows without sending any archive request")
-            deferred = len(pending)
-            taxonomy["breaker_open"] = len(pending)
+                  f"{breaker.last_error}); leaving {len(pending)} "
+                  f"rows queued without sending any archive request")
         else:
             limits = httpx.Limits(
                 max_connections=max(1, workers + 10),
@@ -752,51 +863,98 @@ def _archive_all_locked(links_csv, out_csv, limit=None, workers=None,
                         archive_api, cdx_base, available_base,
                         archive_base, cdx_timeout, snapshot_timeout)
 
-                if workers > 1:
-                    pool = ThreadPoolExecutor(max_workers=workers)
-                    futures = [pool.submit(_one, item) for item in pending]
-                    recorded = set()
-                    try:
-                        for future in futures:
-                            url, status, note, text = future.result()
+                pool = ThreadPoolExecutor(max_workers=workers)
+                # Bounded submission window: a filtered run should not
+                # create hundreds of thousands of futures, and an
+                # unfiltered one should not create 1.8 million. The
+                # window also bounds how much work can be in flight
+                # when the breaker trips. Results are still recorded
+                # in submission order; workers=1 gets a window of one,
+                # which is the old sequential behavior.
+                window = workers * 4 if workers > 1 else 1
+                next_index = 0
+                blocked = deque()  # submitted, but the breaker said no
+                futures = deque()  # (item, future), submission order
+                recorded = set()
+
+                def _fill_window():
+                    # Submit while the breaker is closed. When a probe
+                    # is due, submit exactly one URL and wait for it:
+                    # filling the window would just bounce the rest off
+                    # the half-open breaker. When the breaker is open
+                    # and cooling down (or a probe died mid-flight and
+                    # left it half-open), submit nothing at all. That
+                    # is the whole fix for the run that "attempted"
+                    # 1.8 million URLs after an early trip.
+                    nonlocal next_index
+                    while len(futures) < window:
+                        if not blocked and next_index >= len(pending):
+                            return
+                        if breaker.state != "closed" and not (
+                                breaker.probe_due() and not futures):
+                            return
+                        if blocked:
+                            item = blocked.popleft()
+                        else:
+                            item = pending[next_index]
+                            next_index += 1
+                        futures.append((item, pool.submit(_one, item)))
+
+                _fill_window()
+                try:
+                    while futures:
+                        item, future = futures.popleft()
+                        url, status, note, text = future.result()
+                        if note in BREAKER_BLOCKED_NOTES:
+                            # No deciding request was sent, so this is
+                            # not an outcome. Keep the URL at the front
+                            # of the line: if a probe closes the breaker
+                            # later in this run it goes again, otherwise
+                            # it simply stays queued, status untouched.
+                            blocked.append(item)
+                        else:
                             recorded.add(url)
                             record_result(url, status, note, text)
-                    except BaseException:
-                        # Ctrl+C (or a fatal DB failure) stops promptly:
-                        # cancel everything not started, wait only for
-                        # the handful already running, record what
-                        # finished. Never shutdown(wait=True) over the
-                        # whole submitted queue.
-                        for future in futures:
-                            future.cancel()
-                        while True:
+                        _fill_window()
+                except BaseException:
+                    # Ctrl+C (or a fatal DB failure) stops promptly:
+                    # cancel everything not started, wait only for the
+                    # handful already running, record what finished.
+                    # Never shutdown(wait=True) over the whole queue.
+                    for _, future in futures:
+                        future.cancel()
+                    while True:
+                        try:
+                            pool.shutdown(wait=True, cancel_futures=True)
+                            break
+                        except KeyboardInterrupt:
+                            print("  finishing in-flight archive "
+                                  "requests; recorded rows are safe")
+                    for _, future in futures:
+                        if future.cancelled() or not future.done():
+                            continue
+                        try:
+                            url, status, note, text = future.result()
+                        except Exception:
+                            continue
+                        if (url not in recorded
+                                and note not in BREAKER_BLOCKED_NOTES):
+                            recorded.add(url)
                             try:
-                                pool.shutdown(wait=True,
-                                              cancel_futures=True)
-                                break
-                            except KeyboardInterrupt:
-                                print("  finishing in-flight archive "
-                                      "requests; recorded rows are safe")
-                        for future in futures:
-                            if future.cancelled() or not future.done():
-                                continue
-                            try:
-                                url, status, note, text = future.result()
-                            except Exception:
-                                continue
-                            if url not in recorded:
-                                recorded.add(url)
-                                try:
-                                    record_result(url, status, note, text)
-                                except RuntimeError:
-                                    pass
-                        raise
-                    else:
-                        pool.shutdown(wait=True)
+                                record_result(url, status, note, text)
+                            except RuntimeError:
+                                pass
+                    raise
                 else:
-                    for item in pending:
-                        url, status, note, text = _one(item)
-                        record_result(url, status, note, text)
+                    pool.shutdown(wait=True)
+                left = len(pending) - finished
+                if left and breaker.state != "closed":
+                    print(f"  archive breaker {breaker.state.upper()} "
+                          f"(cooldown {breaker.cooldown:g}s, last "
+                          f"error: {breaker.last_error}); stopped "
+                          f"submitting with {left:,} of "
+                          f"{len(pending):,} queued URLs unattempted "
+                          "and untouched in the DB")
     except KeyboardInterrupt:
         print("  interrupted -- recorded archive rows are saved; "
               "rerun to continue the queue")
@@ -831,12 +989,18 @@ def _archive_all_locked(links_csv, out_csv, limit=None, workers=None,
                                "cdx_timeout": cdx_timeout,
                                "snapshot_timeout": snapshot_timeout,
                                "retry_deferred": retry_deferred,
-                               "allow_subset_links": allow_subset_links},
-                    "totals": {"attempted": count, "loaded": loaded,
+                               "allow_subset_links": allow_subset_links,
+                               "plan_csv": str(plan_csv) if plan_csv else None,
+                               "tiers": (sorted(selected_tiers)
+                                         if selected_tiers else None)},
+                    "totals": {"queued": len(pending),
+                               "attempted": count, "loaded": loaded,
                                "no_snapshot": no_snapshot,
                                "deferred": deferred,
+                               "left_queued": len(pending) - finished,
                                "record_failures": record_failures,
                                "skipped_not_in_links": skipped_not_in_links,
+                               "plan": plan_counts,
                                "db_status_counts": state.outcome_counts(),
                                "elapsed_secs": round(
                                    time.monotonic() - started, 1)},
@@ -863,9 +1027,19 @@ def _archive_all_locked(links_csv, out_csv, limit=None, workers=None,
         raise RuntimeError(
             f"export of {out_csv} failed: {export_error} "
             f"(state DB is intact; re-run to re-export)")
-    print(f"archive: {count} attempted, {loaded} loaded, "
-          f"{no_snapshot} no snapshot, {deferred} deferred "
-          f"(breaker={breaker.state if breaker else '?'})")
+    left = len(pending) - finished
+    summary = (f"archive: {count} attempted of {len(pending)} queued, "
+               f"{loaded} loaded, {no_snapshot} no snapshot, "
+               f"{deferred} deferred")
+    if left:
+        summary += f", {left} left queued"
+    if breaker is not None and breaker.state != "closed":
+        summary += (f" (breaker={breaker.state}, cooldown "
+                    f"{breaker.cooldown:g}s, last error: "
+                    f"{breaker.last_error})")
+    else:
+        summary += f" (breaker={breaker.state if breaker else '?'})"
+    print(summary)
     return count, loaded
 
 
@@ -898,6 +1072,14 @@ def main():
                         help="seconds the breaker stays open after "
                              "tripping (default 600; doubles per failed "
                              "probe, cap 2h)")
+    parser.add_argument("--plan", default=None,
+                        help="archive plan CSV from archive_filter.py; "
+                             "the plan is intersected with the current "
+                             "DB queue, so resolved URLs are skipped")
+    parser.add_argument("--tiers", default=None,
+                        help="plan tiers to run, comma-separated "
+                             "(default now,next; audit runs the "
+                             "deterministic bulk/skip audit sample)")
     parser.add_argument("--allow-subset-links", action="store_true",
                         help="allow a links file much smaller than the "
                              "state DB (export shrinks to the subset)")
@@ -933,7 +1115,8 @@ def main():
                     allow_subset_links=args.allow_subset_links,
                     cdx_base=args.cdx_base,
                     available_base=args.available_base,
-                    archive_base=args.archive_base)
+                    archive_base=args.archive_base,
+                    plan_csv=args.plan, tiers=args.tiers)
     except (RuntimeError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

@@ -80,8 +80,9 @@ ARCHIVE_API = "cdx"        # snapshot-availability API: "cdx" or
 # Circuit breaker (archive only): trip after this many consecutive
 # CDX/snapshot failures, or an error rate above BREAKER_MAX_ERROR_RATE
 # over the last BREAKER_WINDOW lookups. While open, zero archive
-# requests are sent; the remaining queue is deferred and the command
-# exits 0. Cooldown doubles after each failed half-open probe, capped.
+# requests are sent and no new work is submitted; unattempted URLs
+# keep their DB status and stay queued for a later run. Cooldown
+# doubles after each failed half-open probe, capped.
 BREAKER_MAX_CONSECUTIVE = 10
 BREAKER_WINDOW = 50
 BREAKER_MAX_ERROR_RATE = 0.5

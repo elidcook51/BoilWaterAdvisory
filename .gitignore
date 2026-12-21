@@ -7,3 +7,6 @@ bwa_crawler
 *.done
 *.db
 *.md
+*.lock
+data/
+*.tmp

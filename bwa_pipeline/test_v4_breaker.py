@@ -17,6 +17,11 @@ the test switches between runs. No live sites are hit.
   B6  available server-error-inside-200 counts as a failure and trips
   B7  "no snapshot" is terminal and does NOT trip the breaker
   B8  a worker never dies on one URL (lookup raising becomes deferred)
+  B9  mid-run trip with real concurrency: submission stops, in-flight
+      outcomes still record, and the tail keeps its exact DB status
+      and note (the v6.1 fix for the 1.8M-"attempted" run)
+  B10 half-open probe success with workers=4 resumes and finishes
+  B11 half-open probe failure with workers=4 makes one call and stops
 
 Run: ~/workspace/bwa_build/.venv/bin/python test_v4_breaker.py
 """
@@ -53,7 +58,7 @@ ARTICLE = ("<html><head><title>Test article</title></head><body><article>"
 PORT = 8941
 BASE = f"http://127.0.0.1:{PORT}"
 STATE = {"mode": "ok", "cdx_calls": 0, "available_calls": 0,
-         "snapshot_calls": 0}
+         "snapshot_calls": 0, "ok_cdx_budget": 0}
 STATE_LOCK = threading.Lock()
 
 
@@ -85,6 +90,13 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/cdx":
             _bump("cdx_calls")
             mode = STATE["mode"]
+            if mode == "ok-then-429":
+                with STATE_LOCK:
+                    if STATE["ok_cdx_budget"] > 0:
+                        STATE["ok_cdx_budget"] -= 1
+                        mode = "ok"
+                    else:
+                        mode = "429"
             if mode == "429":
                 self._send(429, "<html><body>rate limit exceeded, try later"
                            "</body></html>")
@@ -194,7 +206,8 @@ count, loaded = archive.archive_all(
     archive_base=BASE, breaker_cooldown=0.5)
 el = time.time() - t0
 calls = STATE["cdx_calls"] - before
-check("40 attempted, 0 loaded", (count, loaded) == (40, 0), f"({count}, {loaded})")
+check("10 attempted, 0 loaded (not 40: the rest never got a request)",
+      (count, loaded) == (10, 0), f"({count}, {loaded})")
 check("exactly 10 CDX calls, then zero further requests",
       calls == 10, f"({calls} calls)")
 check("fast exit (no per-URL sleeps)", el < 20, f"({el:.1f}s)")
@@ -203,9 +216,20 @@ check("manifest says breaker open, 10 consecutive failures",
       manifest["breaker"]["state"] == "open"
       and manifest["breaker"]["consecutive"] >= 10,
       f"({manifest['breaker']})")
+check("manifest separates attempted from left queued",
+      manifest["totals"]["queued"] == 40
+      and manifest["totals"]["attempted"] == 10
+      and manifest["totals"]["left_queued"] == 30
+      and manifest["totals"]["deferred"] == 10
+      and "breaker_open" not in manifest["taxonomy"],
+      f"({manifest['totals']})")
 state = RunState(str(OUT / "b2_texts_state.db"))
-check("all 40 rows deferred (archive-deferred)",
-      all(state.get_record(u)["status"] == "archive-deferred" for u in urls))
+check("only the 10 attempted rows became archive-deferred",
+      all(state.get_record(u)["status"] == "archive-deferred"
+          for u in urls[:10]))
+check("the 30 unattempted rows keep their exact status and note",
+      all(state.get_record(u)["status"] == "wayback-retry"
+          and state.get_record(u)["note"] == "HTTP 404" for u in urls[10:]))
 state.close()
 before = STATE["cdx_calls"]
 t0 = time.time()
@@ -216,6 +240,18 @@ el = time.time() - t0
 check("second run inside the cooldown sends zero CDX requests",
       STATE["cdx_calls"] - before == 0, f"(+{STATE['cdx_calls'] - before})")
 check("second run exits 0 quickly", el < 5, f"({el:.1f}s)")
+check("cooldown run attempted nothing and left all 40 queued",
+      (count, loaded) == (0, 0)
+      and read_manifest("b2")["totals"]["left_queued"] == 40
+      and read_manifest("b2")["totals"]["deferred"] == 0)
+state = RunState(str(OUT / "b2_texts_state.db"))
+check("cooldown run touched no status at all",
+      all(state.get_record(u)["status"] == "archive-deferred"
+          for u in urls[:10])
+      and all(state.get_record(u)["status"] == "wayback-retry"
+              and state.get_record(u)["note"] == "HTTP 404"
+              for u in urls[10:]))
+state.close()
 
 # ---------------- B3: half-open probe success ----------------
 print("=== B3: half-open probe success resumes the queue ===")
@@ -245,9 +281,11 @@ before = STATE["cdx_calls"]
 count, loaded = archive.archive_all(
     links, out, workers=1, archive_rate=0, cdx_base=f"{BASE}/cdx",
     archive_base=BASE, retry_deferred=True, breaker_cooldown=1.0)
-check("probe failure: exactly 1 CDX call, 0 loaded",
-      STATE["cdx_calls"] - before == 1 and loaded == 0,
-      f"(+{STATE['cdx_calls'] - before} calls, loaded={loaded})")
+check("probe failure: exactly 1 CDX call, 1 attempted, 0 loaded",
+      STATE["cdx_calls"] - before == 1 and (count, loaded) == (1, 0),
+      f"(+{STATE['cdx_calls'] - before} calls, count={count})")
+check("failed probe left the other 39 queued, unchurned",
+      read_manifest("b4")["totals"]["left_queued"] == 39)
 manifest = read_manifest("b4")
 check("cooldown doubled to 2s, breaker open",
       manifest["breaker"]["state"] == "open"
@@ -284,6 +322,9 @@ check("20 available calls (10 URLs x 2 attempts), 0 loaded",
       f"(+{STATE['available_calls'] - before} calls)")
 check("breaker open in the manifest",
       read_manifest("b6")["breaker"]["state"] == "open")
+check("10 attempted, 30 left queued",
+      count == 10 and read_manifest("b6")["totals"]["left_queued"] == 30,
+      f"(count={count})")
 
 # ---------------- B7: no snapshot is terminal ----------------
 print("=== B7: no snapshot does not trip the breaker ===")
@@ -333,6 +374,99 @@ check("raising URL recorded as archive-deferred",
       and "worker failed" in rec["note"], f"({rec})")
 check("other URLs still loaded",
       loaded == 3, f"(loaded={loaded})")
+state.close()
+
+
+# ---------------- B9: mid-run trip, real concurrency ----------------
+print("=== B9: mid-run trip stops submission, tail untouched ===")
+STATE["mode"] = "ok-then-429"
+STATE["ok_cdx_budget"] = 20
+urls9 = [f"{BASE}/gone/{i}" for i in range(1, 401)]
+links, out = setup_run("b9", urls9)
+before = STATE["cdx_calls"]
+t0 = time.time()
+count, loaded = archive.archive_all(
+    links, out, workers=4, archive_rate=0, cdx_base=f"{BASE}/cdx",
+    archive_base=BASE, breaker_cooldown=600)
+el = time.time() - t0
+calls = STATE["cdx_calls"] - before
+manifest = read_manifest("b9")
+check("genuine in-flight outcomes still recorded (some loaded)",
+      loaded >= 5, f"(loaded={loaded}, attempted={count})")
+check("submission stopped: CDX calls bounded far below the 400 queue",
+      calls < 120, f"({calls} calls in {el:.1f}s)")
+check("manifest arithmetic: attempted + left_queued == queued",
+      manifest["totals"]["queued"] == 400
+      and manifest["totals"]["attempted"] == count
+      and count + manifest["totals"]["left_queued"] == 400
+      and manifest["totals"]["left_queued"] > 300
+      and manifest["breaker"]["state"] == "open"
+      and "429" in manifest["breaker"]["last_error"],
+      f"({manifest['totals']})")
+check("no breaker-open placeholders in the taxonomy",
+      "breaker_open" not in manifest["taxonomy"]
+      and "breaker open" not in manifest["taxonomy"])
+state = RunState(str(OUT / "b9_texts_state.db"))
+check("the last 200 URLs keep their exact pre-run status and note",
+      all(state.get_record(u)["status"] == "wayback-retry"
+          and state.get_record(u)["note"] == "HTTP 404"
+          for u in urls9[200:]))
+check("loaded rows in the DB match the summary",
+      sum(state.get_record(u)["status"] == "loaded" for u in urls9) == loaded)
+state.close()
+
+# ---------------- B10: probe success, workers=4 ----------------
+print("=== B10: half-open probe success resumes with workers=4 ===")
+STATE["mode"] = "429"
+urls10 = [f"{BASE}/gone/{i}" for i in range(1, 61)]
+links, out = setup_run("b10", urls10)
+archive.archive_all(links, out, workers=4, archive_rate=0,
+                    cdx_base=f"{BASE}/cdx", archive_base=BASE,
+                    breaker_cooldown=0.5)
+time.sleep(0.6)
+STATE["mode"] = "ok"
+before = (STATE["cdx_calls"], STATE["snapshot_calls"])
+count, loaded = archive.archive_all(
+    links, out, workers=4, archive_rate=0, cdx_base=f"{BASE}/cdx",
+    archive_base=BASE, breaker_cooldown=0.5)
+check("one probe closed the breaker and the whole queue finished",
+      (count, loaded) == (60, 60), f"({count}, {loaded})")
+check("exactly one lookup and snapshot per URL, probe included",
+      (STATE["cdx_calls"] - before[0],
+       STATE["snapshot_calls"] - before[1]) == (60, 60))
+check("nothing left queued, breaker closed",
+      read_manifest("b10")["totals"]["left_queued"] == 0
+      and read_manifest("b10")["breaker"]["state"] == "closed")
+
+# ---------------- B11: probe failure, workers=4 ----------------
+print("=== B11: half-open probe failure stops again, workers=4 ===")
+STATE["mode"] = "429"
+urls11 = [f"{BASE}/gone/{i}" for i in range(1, 201)]
+links, out = setup_run("b11", urls11)
+archive.archive_all(links, out, workers=4, archive_rate=0,
+                    cdx_base=f"{BASE}/cdx", archive_base=BASE,
+                    breaker_cooldown=0.5)
+time.sleep(0.6)
+before = STATE["cdx_calls"]
+t0 = time.time()
+count, loaded = archive.archive_all(
+    links, out, workers=4, archive_rate=0, cdx_base=f"{BASE}/cdx",
+    archive_base=BASE, breaker_cooldown=0.5)
+el = time.time() - t0
+check("failed probe: exactly 1 CDX call and 1 attempted, no churn",
+      STATE["cdx_calls"] - before == 1 and (count, loaded) == (1, 0),
+      f"(+{STATE['cdx_calls'] - before} calls, {el:.1f}s)")
+manifest = read_manifest("b11")
+check("cooldown doubled and the rest stayed queued",
+      manifest["breaker"]["state"] == "open"
+      and manifest["breaker"]["cooldown"] == 1.0
+      and manifest["totals"]["left_queued"] == 199,
+      f"({manifest['totals']})")
+state = RunState(str(OUT / "b11_texts_state.db"))
+check("the tail still has its exact pre-run status and note",
+      all(state.get_record(u)["status"] == "wayback-retry"
+          and state.get_record(u)["note"] == "HTTP 404"
+          for u in urls11[100:]))
 state.close()
 
 print()
